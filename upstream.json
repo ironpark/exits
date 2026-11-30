@@ -1,0 +1,36 @@
+{
+  "repository": "https://github.com/microsoft/TypeScript.git",
+  "ref": "main",
+  "commit": "6327ae16673fe527482c24c37814a5b55162395d",
+  "subdir": "tsc",
+  "upstreamModule": "github.com/microsoft/TypeScript/tsc",
+  "targetModule": "github.com/ironpark/exits",
+  "targetDir": "ts",
+  "excludeDirs": [
+    "api",
+    "execute",
+    "fourslash",
+    "fswatch",
+    "ls/autoimport",
+    "ls/change",
+    "ls/lsconv",
+    "lsp/lspwatcher",
+    "pprof",
+    "project",
+    "repo",
+    "stringutil/_scripts",
+    "testrunner",
+    "testutil",
+    "tsoptions/tsoptionstest",
+    "vfs/vfsmock",
+    "vfs/vfstest"
+  ],
+  "excludeFiles": [
+    "ls/*.go",
+    "lsp/*.go",
+    "**/*_test.go",
+    "**/testdata/**",
+    "**/generate.go",
+    "**/generate_deps.go"
+  ]
+}

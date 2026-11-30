@@ -1,0 +1,47 @@
+name: Sync Upstream TypeScript
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # Weekly on Monday 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream git ref (branch, tag, or commit SHA)"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run upstream sync
+        run: |
+          REF="${{ github.event.inputs.ref || 'main' }}"
+          go run ./internal/cmd/sync --ref="$REF" --update-manifest
+
+      - name: Cross-platform build & tests
+        run: |
+          make build-all
+          make test-race
+
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/sync-upstream
+          title: "chore: sync upstream TypeScript compiler"
+          commit-message: "chore: sync upstream TypeScript compiler"
+          body: |
+            Automated upstream sync from `microsoft/TypeScript/tsc`.
+
+            - Cross-platform builds (`darwin/arm64`, `linux/amd64`, `windows/amd64`) passed.
+            - All `exits` Layer 2 contract tests passed with `-race`.
