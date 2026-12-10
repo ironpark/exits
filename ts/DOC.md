@@ -7,5 +7,5 @@
 
 - **Upstream Repository**: https://github.com/microsoft/TypeScript.git
 - **Ref**: `main`
-- **Commit**: `6327ae16673fe527482c24c37814a5b55162395d`
+- **Commit**: `c567069899acb5d37eaa07276a17f281f8004210`
 - **Synced Files**: 473
