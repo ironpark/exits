@@ -8,5 +8,5 @@ const (
 	// UpstreamRef is the upstream Git ref tracked in upstream.json.
 	UpstreamRef = "main"
 	// UpstreamCommit is the exact upstream Git commit SHA synced into ts/.
-	UpstreamCommit = "c567069899acb5d37eaa07276a17f281f8004210"
+	UpstreamCommit = "5b5c3cf247c8da59b67ab5c97e5265fa2990fe45"
 )
