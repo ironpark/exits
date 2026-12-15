@@ -8,6 +8,7 @@ import (
 
 	"github.com/ironpark/exits"
 	"github.com/ironpark/exits/inspect"
+	"github.com/ironpark/exits/ts/ast"
 	"github.com/ironpark/exits/ts/checker"
 )
 
@@ -163,5 +164,173 @@ func toJSONSchema(ti *inspect.TypeInfo) map[string]any {
 		return res
 	default:
 		return map[string]any{}
+	}
+}
+
+func TestInspectBuiltinsTuplesClassesDecoratorsAndImports(t *testing.T) {
+	ctx := context.Background()
+	proj, err := exits.NewVirtual(ctx, map[string]string{
+		"base.ts": `export class BaseEntity {
+  id: string = "";
+}
+export function Controller(path: string): ClassDecorator { return () => {}; }
+export function Get(route: string): MethodDecorator { return () => {}; }
+`,
+		"service.ts": `import { BaseEntity, Controller, Get } from "./base";
+import type { BaseEntity as BaseAlias } from "./base";
+export * from "./base";
+
+export interface Payload {
+  createdAt: Date;
+  pattern: RegExp;
+  bytes: Uint8Array;
+  counts: Map<string, number>;
+  tags: ReadonlySet<string>;
+  coords: readonly [x: number, y?: number, ...rest: string[]];
+  ref?: BaseAlias;
+}
+
+@Controller("/users")
+export class UserController extends BaseEntity {
+  /**
+   * Fetch a single user.
+   * @param id - The user identifier
+   */
+  @Get(":id")
+  getUser(id: string): Payload | null {
+    return null;
+  }
+}
+`,
+	})
+	if err != nil {
+		t.Fatalf("NewVirtual failed: %v", err)
+	}
+
+	sf := proj.SourceFile("service.ts")
+
+	// 1. Module dependency graph extraction via inspect.Imports
+	imports := inspect.Imports(proj.RawProgram(), sf)
+	if len(imports) != 3 {
+		t.Fatalf("expected 3 module imports/re-exports, got %d: %+v", len(imports), imports)
+	}
+	if imports[0].Kind != inspect.ImportStatic || imports[0].ResolvedFile != "/base.ts" || imports[0].ResolvedSourceFile == nil {
+		t.Fatalf("unexpected first import: %+v", imports[0])
+	}
+	if imports[1].Kind != inspect.ImportTypeOnly || len(imports[1].Names) != 1 || imports[1].Names[0] != "BaseEntity" {
+		t.Fatalf("unexpected type-only import: %+v", imports[1])
+	}
+	if imports[2].Kind != inspect.ExportFrom || len(imports[2].Names) != 1 || imports[2].Names[0] != "*" {
+		t.Fatalf("unexpected export-all entry: %+v", imports[2])
+	}
+
+	err = proj.WithCheckerForFile(ctx, sf, func(c *checker.Checker) error {
+		in := inspect.New(c)
+		byName := map[string]inspect.ExportedSymbol{}
+		for _, exp := range in.Exports(sf) {
+			byName[exp.Name] = exp
+		}
+
+		// 2. Built-ins (Date, RegExp, Uint8Array, Map, ReadonlySet) + Labeled Readonly Tuple
+		payload := in.DescribeType(byName["Payload"].Type, byName["Payload"].Declaration)
+		props := map[string]inspect.PropertyInfo{}
+		for _, p := range payload.Properties {
+			props[p.Name] = p
+		}
+
+		if props["createdAt"].Type.Kind != inspect.KindBuiltin || props["createdAt"].Type.Name != "Date" || len(props["createdAt"].Type.Properties) != 0 {
+			t.Fatalf("expected Date to be KindBuiltin without prototype properties, got: %+v", props["createdAt"].Type)
+		}
+		if props["pattern"].Type.Kind != inspect.KindBuiltin || props["pattern"].Type.Name != "RegExp" {
+			t.Fatalf("expected RegExp builtin, got: %+v", props["pattern"].Type)
+		}
+		if props["bytes"].Type.Kind != inspect.KindBuiltin || props["bytes"].Type.Name != "Uint8Array" {
+			t.Fatalf("expected Uint8Array builtin, got: %+v", props["bytes"].Type)
+		}
+		if m := props["counts"].Type; m.Kind != inspect.KindMap || len(m.Elements) != 2 || m.Elements[0].Primitive != "string" || m.Elements[1].Primitive != "number" {
+			t.Fatalf("expected Map<string, number>, got: %+v", m)
+		}
+		if s := props["tags"].Type; s.Kind != inspect.KindSet || !s.Readonly || len(s.Elements) != 1 || s.Elements[0].Primitive != "string" {
+			t.Fatalf("expected ReadonlySet<string>, got: %+v", s)
+		}
+
+		coords := props["coords"].Type
+		if coords.Kind != inspect.KindTuple || !coords.Readonly || len(coords.TupleElements) != 3 {
+			t.Fatalf("expected readonly 3-element tuple, got: %+v", coords)
+		}
+		if coords.TupleElements[0].Label != "x" || coords.TupleElements[0].Optional {
+			t.Fatalf("unexpected tuple elem 0: %+v", coords.TupleElements[0])
+		}
+		if coords.TupleElements[1].Label != "y" || !coords.TupleElements[1].Optional {
+			t.Fatalf("unexpected tuple elem 1: %+v", coords.TupleElements[1])
+		}
+		if coords.TupleElements[2].Label != "rest" || !coords.TupleElements[2].Rest {
+			t.Fatalf("unexpected tuple elem 2: %+v", coords.TupleElements[2])
+		}
+
+		// 3. Class BaseTypes, ConstructSignatures, Decorators, and @param JSDoc
+		ctrlExp := byName["UserController"]
+		if len(ctrlExp.Decorators) != 1 || ctrlExp.Decorators[0].Name != "Controller" || len(ctrlExp.Decorators[0].Arguments) != 1 || ctrlExp.Decorators[0].Arguments[0] != `"/users"` {
+			t.Fatalf("unexpected class decorators: %+v", ctrlExp.Decorators)
+		}
+		ctrlInfo := in.DescribeType(ctrlExp.Type, ctrlExp.Declaration)
+		if len(ctrlInfo.BaseTypes) != 1 || ctrlInfo.BaseTypes[0].Name != "BaseEntity" {
+			t.Fatalf("expected BaseEntity in BaseTypes, got: %+v", ctrlInfo.BaseTypes)
+		}
+		ctorInfo := in.DescribeType(ctrlExp.ValueType, ctrlExp.Declaration)
+		if len(ctorInfo.ConstructSignatures) == 0 {
+			t.Fatalf("expected construct signatures on typeof UserController, got: %+v", ctorInfo)
+		}
+
+		var getUserProp *inspect.PropertyInfo
+		for i := range ctrlInfo.Properties {
+			if ctrlInfo.Properties[i].Name == "getUser" {
+				getUserProp = &ctrlInfo.Properties[i]
+				break
+			}
+		}
+		if getUserProp == nil {
+			t.Fatal("getUser method not found on UserController")
+		}
+		if len(getUserProp.Decorators) != 1 || getUserProp.Decorators[0].Name != "Get" {
+			t.Fatalf("unexpected method decorators: %+v", getUserProp.Decorators)
+		}
+		if len(getUserProp.Type.Signatures) != 1 {
+			t.Fatalf("expected 1 signature on getUser, got: %+v", getUserProp.Type)
+		}
+		sig := getUserProp.Type.Signatures[0]
+		if len(sig.Parameters) != 1 || sig.Parameters[0].JSDoc != "The user identifier" {
+			t.Fatalf("expected @param doc on id parameter, got: %+v (jsdoc=%+v)", sig.Parameters, sig.JSDoc)
+		}
+
+		// 4. Custom hook overrides Date to primitive string
+		customPayload := in.DescribeType(byName["Payload"].Type, byName["Payload"].Declaration, inspect.WithCustomTypeHook(func(typ *checker.Type) (*inspect.TypeInfo, bool) {
+			if typ.Symbol() != nil && typ.Symbol().Name() == "Date" {
+				return &inspect.TypeInfo{Kind: inspect.KindPrimitive, Primitive: "string", Name: "ISODate"}, true
+			}
+			return nil, false
+		}))
+		for _, p := range customPayload.Properties {
+			if p.Name == "createdAt" && (p.Type.Kind != inspect.KindPrimitive || p.Type.Name != "ISODate") {
+				t.Fatalf("expected custom hook to override Date, got: %+v", p.Type)
+			}
+		}
+
+		// Ensure Walk finds ClassDeclaration cleanly
+		foundClass := false
+		inspect.Walk(sf.AsNode(), func(n *ast.Node) bool {
+			if n.Kind == ast.KindClassDeclaration {
+				foundClass = true
+				return false
+			}
+			return true
+		})
+		if !foundClass {
+			t.Fatal("expected Walk to visit ClassDeclaration")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithCheckerForFile failed: %v", err)
 	}
 }

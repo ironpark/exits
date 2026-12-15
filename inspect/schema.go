@@ -15,6 +15,9 @@ const (
 	KindLiteral      TypeKind = "literal"
 	KindArray        TypeKind = "array"
 	KindTuple        TypeKind = "tuple"
+	KindMap          TypeKind = "map"
+	KindSet          TypeKind = "set"
+	KindBuiltin      TypeKind = "builtin"
 	KindObject       TypeKind = "object"
 	KindUnion        TypeKind = "union"
 	KindIntersection TypeKind = "intersection"
@@ -26,43 +29,88 @@ const (
 	KindUnknown      TypeKind = "unknown"
 )
 
+// WellKnownBuiltins lists standard ECMAScript/Web built-in object types that
+// DescribeType recognizes as KindBuiltin rather than expanding their prototype
+// methods into Properties.
+var WellKnownBuiltins = map[string]bool{
+	"Date":              true,
+	"RegExp":            true,
+	"Error":             true,
+	"URL":               true,
+	"URLSearchParams":   true,
+	"ArrayBuffer":       true,
+	"SharedArrayBuffer": true,
+	"DataView":          true,
+	"Int8Array":         true,
+	"Uint8Array":        true,
+	"Uint8ClampedArray": true,
+	"Int16Array":        true,
+	"Uint16Array":       true,
+	"Int32Array":        true,
+	"Uint32Array":       true,
+	"Float32Array":      true,
+	"Float64Array":      true,
+	"BigInt64Array":     true,
+	"BigUint64Array":    true,
+	"WeakMap":           true,
+	"WeakSet":           true,
+	"Function":          true,
+}
+
+// TupleElementInfo describes a single element in a tuple type, preserving
+// TypeScript labeled tuple names, optionality (`?`), and rest markers (`...`).
+type TupleElementInfo struct {
+	Label    string
+	Type     *TypeInfo
+	Optional bool
+	Rest     bool
+}
+
 // TypeInfo is a cycle-safe, normalized structural representation of a
 // *checker.Type. RawType always preserves direct access to the compiler type.
 type TypeInfo struct {
-	ID           checker.TypeId
-	Kind         TypeKind
-	Name         string          // Type alias or symbol name, when named
-	Text         string          // checker.TypeToString(t)
-	Primitive    string          // Populated when Kind == KindPrimitive
-	LiteralValue any             // string | float64 | bool | string(bigint) when Kind == KindLiteral
-	Properties   []PropertyInfo  // Populated for Object / Interface types
-	Elements     []*TypeInfo     // Array elem (len 1), Promise inner (len 1), Tuple elems, Union/Intersection arms
-	Signatures   []SignatureInfo // Call signatures for Function / callable objects
-	IndexInfos   []IndexInfo     // Index signatures such as Record<string, T> or [k: string]: V
-	IsRecursive  bool            // True when this node terminates a recursive cycle (Kind == KindRef)
-	RawType      *checker.Type
+	ID                  checker.TypeId
+	Kind                TypeKind
+	Name                string             // Type alias, interface, class, or built-in name
+	Text                string             // checker.TypeToString(t)
+	Primitive           string             // Populated when Kind == KindPrimitive
+	LiteralValue        any                // string | float64 | bool | string(bigint) when Kind == KindLiteral
+	Readonly            bool               // True for ReadonlyArray, ReadonlyMap, ReadonlySet, readonly tuple
+	Properties          []PropertyInfo     // Populated for Object / Interface / Class types
+	Elements            []*TypeInfo        // Array/Set/Promise elem, Map [K,V], Tuple elems, Union/Intersection arms
+	TupleElements       []TupleElementInfo // Detailed tuple element metadata (labels, optional, rest)
+	TypeArguments       []*TypeInfo        // Generic type arguments on referenced or aliased types
+	BaseTypes           []*TypeInfo        // Direct base classes / extended interfaces
+	Signatures          []SignatureInfo    // Call signatures for Function / callable objects
+	ConstructSignatures []SignatureInfo    // Constructor signatures (`new (...) => T`)
+	IndexInfos          []IndexInfo        // Index signatures such as Record<string, T> or [k: string]: V
+	IsRecursive         bool               // True when this node terminates a recursive cycle (Kind == KindRef)
+	RawType             *checker.Type
 }
 
-// PropertyInfo describes a resolved property on an object or interface type.
+// PropertyInfo describes a resolved property on an object, interface, or class type.
 type PropertyInfo struct {
 	Name        string
 	Type        *TypeInfo
 	Optional    bool
 	Readonly    bool
 	JSDoc       JSDocInfo
+	Decorators  []DecoratorInfo
 	Symbol      *ast.Symbol
 	Declaration *ast.Node
 }
 
-// ParamInfo describes a single parameter in a call signature.
+// ParamInfo describes a single parameter in a call or construct signature.
 type ParamInfo struct {
-	Name     string
-	Type     *TypeInfo
-	Optional bool
-	Rest     bool
+	Name       string
+	Type       *TypeInfo
+	Optional   bool
+	Rest       bool
+	JSDoc      string
+	Decorators []DecoratorInfo
 }
 
-// SignatureInfo describes a resolved call signature.
+// SignatureInfo describes a resolved call or construct signature.
 type SignatureInfo struct {
 	Parameters []ParamInfo
 	ReturnType *TypeInfo
@@ -80,7 +128,9 @@ type IndexInfo struct {
 type DescribeOption func(*describeConfig)
 
 type describeConfig struct {
-	maxDepth int
+	maxDepth       int
+	expandBuiltins bool
+	customHook     func(t *checker.Type) (*TypeInfo, bool)
 }
 
 // WithMaxDepth limits recursion depth when describing deeply nested types (default: 32).
@@ -89,6 +139,23 @@ func WithMaxDepth(depth int) DescribeOption {
 		if depth > 0 {
 			c.maxDepth = depth
 		}
+	}
+}
+
+// WithExpandBuiltins forces DescribeType to expand built-in object types (such
+// as Date or Map) into full KindObject property lists instead of emitting
+// KindBuiltin / KindMap / KindSet.
+func WithExpandBuiltins(expand bool) DescribeOption {
+	return func(c *describeConfig) {
+		c.expandBuiltins = expand
+	}
+}
+
+// WithCustomTypeHook registers a hook called before default type classification.
+// Returning (info, true) short-circuits default processing for that type.
+func WithCustomTypeHook(fn func(t *checker.Type) (*TypeInfo, bool)) DescribeOption {
+	return func(c *describeConfig) {
+		c.customHook = fn
 	}
 }
 
@@ -102,25 +169,35 @@ func (in *Inspector) DescribeType(t *checker.Type, enclosing *ast.Node, opts ...
 		}
 	}
 	ctx := &describeCtx{
-		in:        in,
-		enclosing: enclosing,
-		maxDepth:  cfg.maxDepth,
-		active:    make(map[checker.TypeId]bool),
+		in:             in,
+		enclosing:      enclosing,
+		maxDepth:       cfg.maxDepth,
+		expandBuiltins: cfg.expandBuiltins,
+		customHook:     cfg.customHook,
+		active:         make(map[checker.TypeId]bool),
 	}
 	return ctx.describe(t, 0)
 }
 
 type describeCtx struct {
-	in        *Inspector
-	enclosing *ast.Node
-	maxDepth  int
-	active    map[checker.TypeId]bool
+	in             *Inspector
+	enclosing      *ast.Node
+	maxDepth       int
+	expandBuiltins bool
+	customHook     func(t *checker.Type) (*TypeInfo, bool)
+	active         map[checker.TypeId]bool
 }
 
 func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 	if t == nil {
 		return &TypeInfo{Kind: KindUnknown}
 	}
+	if d.customHook != nil {
+		if custom, ok := d.customHook(t); ok {
+			return custom
+		}
+	}
+
 	c := d.in.checker
 	id := t.Id()
 	name := typeDisplayName(t)
@@ -154,17 +231,12 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 
 	// 2. Literal types (string, number, boolean, bigint).
 	if flags&checker.TypeFlagsLiteral != 0 {
-		val := extractLiteralValue(t)
-		kind := KindLiteral
-		if flags&checker.TypeFlagsEnumLiteral != 0 && t.Symbol() != nil {
-			kind = KindLiteral
-		}
 		return &TypeInfo{
 			ID:           id,
-			Kind:         kind,
+			Kind:         KindLiteral,
 			Name:         name,
 			Text:         text,
-			LiteralValue: val,
+			LiteralValue: extractLiteralValue(t),
 			RawType:      t,
 		}
 	}
@@ -245,25 +317,48 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 		}
 	}
 
-	// 7. Tuples (`[string, number]`).
+	// 7. Tuples (`[string, number]` and labeled tuples `[id: string, name?: string]`).
 	if t.IsTupleType() {
 		args := c.GetTypeArguments(t)
 		elems := make([]*TypeInfo, 0, len(args))
-		for _, arg := range args {
-			elems = append(elems, d.describe(arg, depth+1))
+		tupleElems := make([]TupleElementInfo, 0, len(args))
+
+		var infos []checker.TupleElementInfo
+		var readonly bool
+		if tt := t.TargetTupleType(); tt != nil {
+			infos = tt.ElementInfos()
+			readonly = tt.IsReadonly()
+		}
+
+		for i, arg := range args {
+			desc := d.describe(arg, depth+1)
+			elems = append(elems, desc)
+			te := TupleElementInfo{Type: desc}
+			if i < len(infos) {
+				ef := infos[i].TupleElementFlags()
+				te.Optional = ef&checker.ElementFlagsOptional != 0
+				te.Rest = ef&(checker.ElementFlagsRest|checker.ElementFlagsVariadic) != 0
+				if decl := infos[i].LabeledDeclaration(); decl != nil && decl.Name() != nil {
+					te.Label = decl.Name().Text()
+				}
+			}
+			tupleElems = append(tupleElems, te)
 		}
 		return &TypeInfo{
-			ID:       id,
-			Kind:     KindTuple,
-			Name:     name,
-			Text:     text,
-			Elements: elems,
-			RawType:  t,
+			ID:            id,
+			Kind:          KindTuple,
+			Name:          name,
+			Text:          text,
+			Readonly:      readonly,
+			Elements:      elems,
+			TupleElements: tupleElems,
+			RawType:       t,
 		}
 	}
 
 	// 8. Arrays (`T[]` / `Array<T>` / `ReadonlyArray<T>`).
-	if c.IsArrayType(t) || isReadonlyArrayType(t) {
+	readonlyArr := isReadonlyArrayType(t)
+	if c.IsArrayType(t) || readonlyArr {
 		elemType := c.GetElementTypeOfArrayType(t)
 		if elemType == nil {
 			if args := c.GetTypeArguments(t); len(args) == 1 {
@@ -279,13 +374,65 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 			Kind:     KindArray,
 			Name:     name,
 			Text:     text,
+			Readonly: readonlyArr,
 			Elements: elems,
 			RawType:  t,
 		}
 	}
 
-	// 9. Call signatures & Objects / Interfaces / Records.
+	// 9. Well-known ECMAScript/Web built-ins (Map, Set, Date, RegExp, TypedArrays, Error...).
+	if !d.expandBuiltins {
+		symName := symbolName(t)
+		switch symName {
+		case "Map", "ReadonlyMap":
+			args := c.GetTypeArguments(t)
+			elems := make([]*TypeInfo, 0, len(args))
+			for _, arg := range args {
+				elems = append(elems, d.describe(arg, depth+1))
+			}
+			return &TypeInfo{
+				ID:            id,
+				Kind:          KindMap,
+				Name:          symName,
+				Text:          text,
+				Readonly:      symName == "ReadonlyMap",
+				Elements:      elems,
+				TypeArguments: elems,
+				RawType:       t,
+			}
+		case "Set", "ReadonlySet":
+			args := c.GetTypeArguments(t)
+			elems := make([]*TypeInfo, 0, len(args))
+			for _, arg := range args {
+				elems = append(elems, d.describe(arg, depth+1))
+			}
+			return &TypeInfo{
+				ID:            id,
+				Kind:          KindSet,
+				Name:          symName,
+				Text:          text,
+				Readonly:      symName == "ReadonlySet",
+				Elements:      elems,
+				TypeArguments: elems,
+				RawType:       t,
+			}
+		default:
+			if WellKnownBuiltins[symName] {
+				return &TypeInfo{
+					ID:            id,
+					Kind:          KindBuiltin,
+					Name:          symName,
+					Text:          text,
+					TypeArguments: d.describeTypeArgs(t, depth+1),
+					RawType:       t,
+				}
+			}
+		}
+	}
+
+	// 10. Call/Construct signatures & Objects / Interfaces / Classes / Records.
 	sigs := c.GetSignaturesOfType(t, checker.SignatureKindCall)
+	ctors := c.GetSignaturesOfType(t, checker.SignatureKindConstruct)
 	props := c.GetPropertiesOfType(t)
 	idxInfos := c.GetIndexInfosOfType(t)
 
@@ -293,8 +440,12 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 	for _, sig := range sigs {
 		sigInfos = append(sigInfos, d.describeSignature(sig, depth+1))
 	}
+	ctorInfos := make([]SignatureInfo, 0, len(ctors))
+	for _, sig := range ctors {
+		ctorInfos = append(ctorInfos, d.describeSignature(sig, depth+1))
+	}
 
-	if len(sigs) > 0 && len(props) == 0 && len(idxInfos) == 0 {
+	if len(sigs) > 0 && len(ctors) == 0 && len(props) == 0 && len(idxInfos) == 0 {
 		return &TypeInfo{
 			ID:         id,
 			Kind:       KindFunction,
@@ -305,7 +456,7 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 		}
 	}
 
-	if flags&checker.TypeFlagsObject != 0 || len(props) > 0 || len(idxInfos) > 0 {
+	if flags&checker.TypeFlagsObject != 0 || len(props) > 0 || len(idxInfos) > 0 || len(ctors) > 0 {
 		propInfos := make([]PropertyInfo, 0, len(props))
 		for _, propSym := range props {
 			propDecl := primaryDeclaration(propSym)
@@ -318,8 +469,10 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 				propType = c.GetTypeOfSymbol(propSym)
 			}
 			var doc JSDocInfo
+			var decs []DecoratorInfo
 			if propDecl != nil {
 				doc = JSDocOf(propDecl)
+				decs = DecoratorsOf(propDecl)
 			}
 			propInfos = append(propInfos, PropertyInfo{
 				Name:        propSym.Name(),
@@ -327,6 +480,7 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 				Optional:    propSym.Flags()&ast.SymbolFlagsOptional != 0,
 				Readonly:    c.IsReadonlySymbol(propSym),
 				JSDoc:       doc,
+				Decorators:  decs,
 				Symbol:      propSym,
 				Declaration: propDecl,
 			})
@@ -341,15 +495,29 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 			})
 		}
 
+		var baseTypes []*TypeInfo
+		if t.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0 {
+			for _, bt := range c.GetBaseTypes(t) {
+				baseTypes = append(baseTypes, d.describe(bt, depth+1))
+			}
+		} else if target := t.Target(); target != nil && target.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0 {
+			for _, bt := range c.GetBaseTypes(target) {
+				baseTypes = append(baseTypes, d.describe(bt, depth+1))
+			}
+		}
+
 		return &TypeInfo{
-			ID:         id,
-			Kind:       KindObject,
-			Name:       name,
-			Text:       text,
-			Properties: propInfos,
-			Signatures: sigInfos,
-			IndexInfos: indexList,
-			RawType:    t,
+			ID:                  id,
+			Kind:                KindObject,
+			Name:                name,
+			Text:                text,
+			Properties:          propInfos,
+			TypeArguments:       d.describeTypeArgs(t, depth+1),
+			BaseTypes:           baseTypes,
+			Signatures:          sigInfos,
+			ConstructSignatures: ctorInfos,
+			IndexInfos:          indexList,
+			RawType:             t,
 		}
 	}
 
@@ -362,8 +530,30 @@ func (d *describeCtx) describe(t *checker.Type, depth int) *TypeInfo {
 	}
 }
 
+func (d *describeCtx) describeTypeArgs(t *checker.Type, depth int) []*TypeInfo {
+	var raw []*checker.Type
+	if alias := t.Alias(); alias != nil && len(alias.TypeArguments()) > 0 {
+		raw = alias.TypeArguments()
+	} else if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
+		raw = d.in.checker.GetTypeArguments(t)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]*TypeInfo, 0, len(raw))
+	for _, arg := range raw {
+		out = append(out, d.describe(arg, depth))
+	}
+	return out
+}
+
 func (d *describeCtx) describeSignature(sig *checker.Signature, depth int) SignatureInfo {
 	c := d.in.checker
+	var doc JSDocInfo
+	if decl := sig.Declaration(); decl != nil {
+		doc = JSDocOf(decl)
+	}
+
 	rawParams := sig.Parameters()
 	params := make([]ParamInfo, 0, len(rawParams))
 	for i, pSym := range rawParams {
@@ -379,16 +569,18 @@ func (d *describeCtx) describeSignature(sig *checker.Signature, depth int) Signa
 			isOpt = c.IsOptionalParameter(pDecl)
 		}
 		isRest := sig.HasRestParameter() && i == len(rawParams)-1
+		var decs []DecoratorInfo
+		if pDecl != nil {
+			decs = DecoratorsOf(pDecl)
+		}
 		params = append(params, ParamInfo{
-			Name:     pSym.Name(),
-			Type:     d.describe(pType, depth+1),
-			Optional: isOpt,
-			Rest:     isRest,
+			Name:       pSym.Name(),
+			Type:       d.describe(pType, depth+1),
+			Optional:   isOpt,
+			Rest:       isRest,
+			JSDoc:      doc.ParamDoc(pSym.Name()),
+			Decorators: decs,
 		})
-	}
-	var doc JSDocInfo
-	if decl := sig.Declaration(); decl != nil {
-		doc = JSDocOf(decl)
 	}
 	return SignatureInfo{
 		Parameters: params,
@@ -444,6 +636,13 @@ func extractLiteralValue(t *checker.Type) any {
 	}
 }
 
+func symbolName(t *checker.Type) string {
+	if sym := t.Symbol(); sym != nil {
+		return sym.Name()
+	}
+	return ""
+}
+
 func typeDisplayName(t *checker.Type) string {
 	if alias := t.Alias(); alias != nil && alias.Symbol() != nil {
 		return alias.Symbol().Name()
@@ -458,8 +657,5 @@ func typeDisplayName(t *checker.Type) string {
 }
 
 func isReadonlyArrayType(t *checker.Type) bool {
-	if sym := t.Symbol(); sym != nil && sym.Name() == "ReadonlyArray" {
-		return true
-	}
-	return false
+	return symbolName(t) == "ReadonlyArray"
 }

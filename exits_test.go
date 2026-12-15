@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ironpark/exits"
@@ -206,5 +207,93 @@ func TestOpenDiskProject(t *testing.T) {
 	}
 	if len(proj.SourceFiles()) != 1 {
 		t.Fatalf("expected 1 user file, got %d", len(proj.SourceFiles()))
+	}
+}
+
+func TestDiskProjectWithOverlayAndUpdateFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "tsconfig.json"), []byte(`{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts"]
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src", "base.ts"), []byte(`export interface Base { id: string; }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	proj, err := exits.Open(ctx, dir, exits.WithOverlay(map[string]string{
+		"src/generated/client.ts": `import { Base } from "../base";
+export const bad: Base = { id: 123 };`,
+	}))
+	if err != nil {
+		t.Fatalf("Open with overlay failed: %v", err)
+	}
+	diags := proj.Diagnostics(ctx)
+	if !exits.HasErrors(diags) || len(exits.ErrorsOnly(diags)) != 1 {
+		t.Fatalf("expected 1 overlay error diagnostic, got: %v", diags)
+	}
+	d := diags[0]
+	if d.Line != 2 || d.EndLine != 2 || d.EndColumn <= d.Column || d.Length <= 0 {
+		t.Fatalf("expected valid diagnostic span, got: %+v", d)
+	}
+
+	// Update overlaid file in memory without touching disk.
+	fixed, err := proj.UpdateFile(ctx, "src/generated/client.ts", `import { Base } from "../base";
+export const good: Base = { id: "ok" };`)
+	if err != nil {
+		t.Fatalf("UpdateFile on disk+overlay project failed: %v", err)
+	}
+	if diags := fixed.Diagnostics(ctx); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics after UpdateFile, got: %v", diags)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "src", "generated", "client.ts")); !os.IsNotExist(statErr) {
+		t.Fatal("overlay file must not be written to disk")
+	}
+}
+
+func TestForEachFileParallel(t *testing.T) {
+	ctx := context.Background()
+	proj, err := exits.NewVirtual(ctx, map[string]string{
+		"a.ts": `export const a: number = 1;`,
+		"b.ts": `export const b: string = "two";`,
+		"c.ts": `export const c: boolean = true;`,
+		"d.ts": "import { a } from \"./a\"; import { b } from \"./b\"; export const d = `${a}-${b}`;",
+	})
+	if err != nil {
+		t.Fatalf("NewVirtual failed: %v", err)
+	}
+
+	var mu sync.Mutex
+	seen := map[string]string{}
+	err = proj.ForEachFileParallel(ctx, func(sf *ast.SourceFile, c *checker.Checker) error {
+		var lastType string
+		for _, stmt := range sf.Statements.Nodes {
+			if stmt.Kind == ast.KindVariableStatement {
+				decls := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes
+				for _, decl := range decls {
+					lastType = c.TypeToString(c.GetTypeAtLocation(decl))
+				}
+			}
+		}
+		mu.Lock()
+		seen[filepath.Base(sf.FileName().AsString())] = lastType
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ForEachFileParallel failed: %v", err)
+	}
+	if len(seen) != 4 || seen["a.ts"] != "number" || seen["b.ts"] != "string" || seen["c.ts"] != "boolean" || seen["d.ts"] != "string" {
+		t.Fatalf("unexpected parallel results: %+v", seen)
 	}
 }

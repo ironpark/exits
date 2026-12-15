@@ -23,25 +23,61 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: true
+
+      - name: Record pre-sync metadata
+        id: before
+        run: |
+          OLD_COMMIT=$(jq -r '.commit' upstream.json)
+          OLD_VERSION=$(sed -n 's/^var version = "\(.*\)"/\1/p' ts/core/version.go)
+          echo "commit=$OLD_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "version=$OLD_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Run upstream sync
         run: |
           REF="${{ github.event.inputs.ref || 'main' }}"
           go run ./internal/cmd/sync --ref="$REF" --update-manifest
 
-      - name: Cross-platform build & tests
+      - name: Record post-sync metadata & diff summary
+        id: after
         run: |
-          make build-all
+          NEW_COMMIT=$(jq -r '.commit' upstream.json)
+          NEW_VERSION=$(sed -n 's/^var version = "\(.*\)"/\1/p' ts/core/version.go)
+          SHORT_NEW="${NEW_COMMIT:0:10}"
+          echo "commit=$NEW_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "short_commit=$SHORT_NEW" >> "$GITHUB_OUTPUT"
+          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "diff_stat<<EOF"
+            git diff --stat | tail -n 30
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Vet, tests, examples & cross-platform build
+        run: |
+          make vet
           make test-race
+          make examples
+          make build-all
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v8
         with:
           branch: chore/sync-upstream
-          title: "chore: sync upstream TypeScript compiler"
-          commit-message: "chore: sync upstream TypeScript compiler"
+          title: "chore: sync upstream TypeScript (${{ steps.after.outputs.version }} @ ${{ steps.after.outputs.short_commit }})"
+          commit-message: "chore: sync upstream TypeScript to ${{ steps.after.outputs.version }} (${{ steps.after.outputs.short_commit }})"
           body: |
             Automated upstream sync from `microsoft/TypeScript/tsc`.
 
-            - Cross-platform builds (`darwin/arm64`, `linux/amd64`, `windows/amd64`) passed.
-            - All `exits` Layer 2 contract tests passed with `-race`.
+            - **Upstream Commit**: [`${{ steps.before.outputs.commit }}` → `${{ steps.after.outputs.commit }}`](https://github.com/microsoft/TypeScript/compare/${{ steps.before.outputs.commit }}...${{ steps.after.outputs.commit }})
+            - **TypeScript Version**: `${{ steps.before.outputs.version }}` → `${{ steps.after.outputs.version }}`
+            - **Checks**: `make vet`, `make test-race`, `make examples`, and `make build-all` (`darwin/arm64`, `linux/amd64`, `windows/amd64`) passed.
+
+            <details>
+            <summary>Diff summary</summary>
+
+            ```text
+            ${{ steps.after.outputs.diff_stat }}
+            ```
+
+            </details>

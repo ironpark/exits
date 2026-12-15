@@ -1,7 +1,7 @@
 // Package inspect provides read-only semantic TypeScript analysis, module
-// export discovery, cycle-safe type structure extraction, and JSDoc parsing
-// for generating downstream artifacts (JSON Schema, OpenAPI, Go/Rust/Python
-// code, RPC stubs, and documentation).
+// export and import discovery, cycle-safe type structure extraction, decorator
+// inspection, and JSDoc parsing for generating downstream artifacts (JSON
+// Schema, OpenAPI, Go/Rust/Python code, RPC stubs, and documentation).
 package inspect
 
 import (
@@ -9,7 +9,9 @@ import (
 
 	"github.com/ironpark/exits/ts/ast"
 	"github.com/ironpark/exits/ts/checker"
+	"github.com/ironpark/exits/ts/core"
 	"github.com/ironpark/exits/ts/nodebuilder"
+	"github.com/ironpark/exits/ts/printer"
 )
 
 // Inspector wraps an acquired *checker.Checker with high-level semantic
@@ -61,6 +63,100 @@ func (j JSDocInfo) Tag(name string) (JSDocTag, bool) {
 	return JSDocTag{}, false
 }
 
+// ParamDoc returns the JSDoc description associated with a `@param` tag for the
+// given parameter name (supporting `@param name desc`, `@param name - desc`,
+// and `@param {Type} name - desc`).
+func (j JSDocInfo) ParamDoc(name string) string {
+	for _, t := range j.Tags {
+		if t.Name != "param" && t.Name != "arg" && t.Name != "argument" {
+			continue
+		}
+		pName, desc := splitParamTag(t.Text)
+		if pName == name {
+			return desc
+		}
+	}
+	return ""
+}
+
+func splitParamTag(text string) (paramName, desc string) {
+	s := strings.TrimSpace(text)
+	// Strip optional JSDoc `{Type}` prefix.
+	if strings.HasPrefix(s, "{") {
+		if end := strings.IndexByte(s, '}'); end >= 0 {
+			s = strings.TrimSpace(s[end+1:])
+		}
+	}
+	if s == "" {
+		return "", ""
+	}
+	idx := strings.IndexAny(s, " \t\r\n")
+	if idx < 0 {
+		return strings.Trim(s, "[]"), ""
+	}
+	rawName := strings.Trim(s[:idx], "[]")
+	if eq := strings.IndexByte(rawName, '='); eq >= 0 {
+		rawName = rawName[:eq]
+	}
+	rest := strings.TrimSpace(s[idx+1:])
+	rest = strings.TrimPrefix(rest, "-")
+	return rawName, strings.TrimSpace(rest)
+}
+
+// DecoratorInfo describes a TypeScript decorator (`@Name` or `@Name(arg1, arg2)`).
+type DecoratorInfo struct {
+	Name       string   // Decorator callee name (e.g. "Controller", "ns.Get")
+	Expression string   // Full printed decorator expression without leading '@'
+	Arguments  []string // Printed argument expressions when called (`@Dec(a, b)`)
+	IsCall     bool
+	Node       *ast.Node
+}
+
+// DecoratorsOf extracts all decorators attached to a class, method, property,
+// accessor, or parameter declaration node.
+func DecoratorsOf(node *ast.Node) []DecoratorInfo {
+	if node == nil || !ast.CanHaveDecorators(node) {
+		return nil
+	}
+	decs := node.Decorators()
+	if len(decs) == 0 {
+		return nil
+	}
+	sf := ast.GetSourceFileOfNode(node)
+	p := printer.NewPrinter(printer.PrinterOptions{
+		NewLine:          core.NewLineKindLF,
+		NeverAsciiEscape: true,
+	}, printer.PrintHandlers{}, nil)
+
+	out := make([]DecoratorInfo, 0, len(decs))
+	for _, d := range decs {
+		expr := d.Expression()
+		if expr == nil {
+			continue
+		}
+		info := DecoratorInfo{
+			Expression: strings.TrimSpace(p.Emit(expr, sf)),
+			Node:       d,
+		}
+		if expr.Kind == ast.KindCallExpression {
+			call := expr.AsCallExpression()
+			info.IsCall = true
+			if call.Expression != nil {
+				info.Name = strings.TrimSpace(p.Emit(call.Expression, sf))
+			}
+			if call.Arguments != nil {
+				for _, arg := range call.Arguments.Nodes {
+					info.Arguments = append(info.Arguments, strings.TrimSpace(p.Emit(arg, sf)))
+				}
+			}
+		} else {
+			info.Name = info.Expression
+		}
+		out = append(out, info)
+	}
+	return out
+}
+
 // ExportedSymbol describes a single symbol exported from a TypeScript module,
 // with re-export aliases resolved and both value/type-space metadata populated.
 type ExportedSymbol struct {
@@ -74,6 +170,7 @@ type ExportedSymbol struct {
 	IsTypeOnly   bool
 	IsDefault    bool
 	JSDoc        JSDocInfo
+	Decorators   []DecoratorInfo
 }
 
 // Exports returns all exported symbols of a module source file, resolving
@@ -127,8 +224,10 @@ func (in *Inspector) Exports(sf *ast.SourceFile) []ExportedSymbol {
 		}
 
 		var doc JSDocInfo
+		var decs []DecoratorInfo
 		if decl != nil {
 			doc = JSDocOf(decl)
+			decs = DecoratorsOf(decl)
 		}
 
 		out = append(out, ExportedSymbol{
@@ -142,6 +241,7 @@ func (in *Inspector) Exports(sf *ast.SourceFile) []ExportedSymbol {
 			IsTypeOnly:   isTypeOnly,
 			IsDefault:    sym.Name() == "default",
 			JSDoc:        doc,
+			Decorators:   decs,
 		})
 	}
 	return out
@@ -211,9 +311,21 @@ func JSDocOf(node *ast.Node) JSDocInfo {
 				if tn := tagNode.TagName(); tn != nil {
 					tagName = tn.Text()
 				}
+				tagText := flattenCommentList(tagNode.CommentList())
+				if tagNode.Kind == ast.KindJSDocParameterTag {
+					paramTag := tagNode.AsJSDocParameterOrPropertyTag()
+					if paramTag != nil && paramTag.Name() != nil {
+						pName := paramTag.Name().Text()
+						if tagText != "" {
+							tagText = pName + " " + tagText
+						} else {
+							tagText = pName
+						}
+					}
+				}
 				tags = append(tags, JSDocTag{
 					Name: tagName,
-					Text: flattenCommentList(tagNode.CommentList()),
+					Text: tagText,
 				})
 			}
 		}

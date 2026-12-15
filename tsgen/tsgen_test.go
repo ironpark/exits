@@ -2,11 +2,18 @@ package tsgen_test
 
 import (
 	"context"
+	"encoding/json"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	gotypes "go/types"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ironpark/exits"
+	tsast "github.com/ironpark/exits/ts/ast"
 	"github.com/ironpark/exits/tsgen"
 )
 
@@ -89,5 +96,136 @@ func TestBuilderAndGoMapperProduceTypeCheckedTS(t *testing.T) {
 	}
 	if diags := proj.Diagnostics(context.Background()); len(diags) != 0 {
 		t.Fatalf("generated TypeScript produced compiler diagnostics:\n%v\ncode:\n%s", diags, code)
+	}
+}
+
+type CustomID string
+
+func (c CustomID) MarshalText() ([]byte, error) { return []byte(c), nil }
+
+type Page[T any] struct {
+	Items []T `json:"items"`
+	Total int `json:"total"`
+}
+
+type EventDTO struct {
+	ID      CustomID        `json:"id"`
+	BigID   int64           `json:"big_id,string"`
+	OptID   *int64          `json:"opt_id,string,omitempty"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+func TestGoMapperGenericsRawMessageTextMarshalerAndStringTag(t *testing.T) {
+	fb := tsgen.NewFile(tsgen.WithIndentSize(2))
+	mapper := tsgen.NewGoMapper(
+		tsgen.WithTypeDocResolver(func(name string) string {
+			if name == "EventDTO" {
+				return "Domain event payload."
+			}
+			return ""
+		}),
+		tsgen.WithFieldDocResolver(func(typeName, fieldName string) string {
+			if typeName == "EventDTO" && fieldName == "BigID" {
+				return "Encoded as string for JS precision safety."
+			}
+			return ""
+		}),
+	)
+
+	mapper.AddType(fb, EventDTO{})
+	mapper.AddType(fb, Page[EventDTO]{})
+	mapper.AddType(fb, Page[Address]{})
+
+	// Also verify static go/types generic interface generation: `export interface Envelope<T>`!
+	fset := token.NewFileSet()
+	goFile, err := parser.ParseFile(fset, "models.go", `package models
+type Item struct { Name string `+"`json:\"name\"`"+` }
+type Envelope[T any] struct { Data T `+"`json:\"data\"`"+`; Ok bool `+"`json:\"ok\"`"+` }
+type ItemEnvelope = Envelope[Item]
+`, 0)
+	if err != nil {
+		t.Fatalf("parse go source: %v", err)
+	}
+	conf := gotypes.Config{Importer: importer.Default()}
+	pkg, err := conf.Check("models", fset, []*ast.File{goFile}, nil)
+	if err != nil {
+		t.Fatalf("typecheck go source: %v", err)
+	}
+	itemEnv := pkg.Scope().Lookup("ItemEnvelope").Type()
+	fb.AddTypeAlias("ItemEnvelope", mapper.AddGoType(fb, itemEnv), tsgen.Export())
+
+	code, err := fb.Render()
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	for _, want := range []string{
+		"/** Domain event payload. */",
+		"/** Encoded as string for JS precision safety. */",
+		"id: string;",
+		"big_id: string;",
+		"opt_id?: string | null;",
+		"payload: unknown;",
+		"export interface Page_EventDTO",
+		"export interface Page_Address",
+		"export interface Envelope<T>",
+		"data: T;",
+		"export type ItemEnvelope = Envelope<Item>;",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("expected rendered TS to contain %q\nfull output:\n%s", want, code)
+		}
+	}
+
+	proj, err := exits.NewVirtual(context.Background(), map[string]string{
+		"models.ts": code,
+	})
+	if err != nil {
+		t.Fatalf("NewVirtual failed: %v", err)
+	}
+	if diags := proj.Diagnostics(context.Background()); len(diags) != 0 {
+		t.Fatalf("generated TS has diagnostics:\n%v\ncode:\n%s", diags, code)
+	}
+}
+
+func TestImportsMergingReExportsAndRuntimeCode(t *testing.T) {
+	fb := tsgen.NewFile(tsgen.WithIndentSize(2))
+
+	// Repeated imports from the same module merge and sort automatically.
+	fb.AddTypeImport("./models", "User")
+	fb.AddTypeImport("./models", "Order", "User")
+	fb.AddNamespaceImport("./utils", "utils")
+	fb.AddExportAll("./models")
+	fb.AddTypeExport("./models", "User")
+
+	fb.AddConst("API_VERSION", fb.String(), fb.LiteralExpr("v2"), tsgen.Export())
+	fb.AddFunction("buildRequest", []tsgen.Param{
+		{Name: "id", Type: fb.String()},
+	}, fb.ObjectLiteral(func(ib *tsgen.InterfaceBuilder) {
+		ib.Property("id", fb.String())
+		ib.Property("version", fb.String())
+	}), []*tsast.Statement{
+		fb.ReturnStmt(fb.ObjectExpr(
+			tsgen.ObjectProp{Key: "id", Value: fb.Ident("id")},
+			tsgen.ObjectProp{Key: "version", Value: fb.Ident("API_VERSION")},
+		)),
+	}, tsgen.Export())
+
+	code, err := fb.Render()
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	for _, want := range []string{
+		`import type { Order, User } from "./models";`,
+		`import * as utils from "./utils";`,
+		`export * from "./models";`,
+		`export type { User } from "./models";`,
+		`export const API_VERSION: string = "v2";`,
+		`export function buildRequest(id: string)`,
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("expected output to contain %q\ngot:\n%s", want, code)
+		}
 	}
 }

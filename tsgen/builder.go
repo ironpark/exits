@@ -5,6 +5,7 @@ package tsgen
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -16,12 +17,24 @@ import (
 	"github.com/ironpark/exits/ts/tspath"
 )
 
+type importKey struct {
+	module   string
+	typeOnly bool
+}
+
+type mergedImport struct {
+	key     importKey
+	names   map[string]bool
+	stmtIdx int
+}
+
 // FileBuilder constructs a synthetic TypeScript source file using TypeScript's
 // native NodeFactory and EmitContext.
 type FileBuilder struct {
 	emitCtx   *printer.EmitContext
 	factory   *ast.NodeFactory
 	stmts     []*ast.Statement
+	imports   map[importKey]*mergedImport
 	indent    int
 	format    bool
 	headerDoc string
@@ -60,6 +73,7 @@ func NewFile(opts ...FileOption) *FileBuilder {
 	b := &FileBuilder{
 		emitCtx: ec,
 		factory: ec.Factory.AsNodeFactory(),
+		imports: make(map[importKey]*mergedImport),
 		indent:  2,
 		format:  true,
 	}
@@ -118,19 +132,44 @@ func (b *FileBuilder) AttachJSDoc(node *ast.Node, text string) *ast.Node {
 	return b.emitCtx.AddSyntheticLeadingComment(node, ast.KindMultiLineCommentTrivia, body, true)
 }
 
-// AddNamedImport appends `import { a, b } from "<moduleSpecifier>";`.
+// AddNamedImport appends (or merges into an existing) `import { a, b } from "<moduleSpecifier>";`.
+// Repeated calls for the same module specifier automatically deduplicate and sort names.
 func (b *FileBuilder) AddNamedImport(moduleSpecifier string, names ...string) *ast.Node {
 	return b.addNamedImport(moduleSpecifier, false, names...)
 }
 
-// AddTypeImport appends `import type { a, b } from "<moduleSpecifier>";`.
+// AddTypeImport appends (or merges into an existing) `import type { a, b } from "<moduleSpecifier>";`.
+// Repeated calls for the same module specifier automatically deduplicate and sort names.
 func (b *FileBuilder) AddTypeImport(moduleSpecifier string, names ...string) *ast.Node {
 	return b.addNamedImport(moduleSpecifier, true, names...)
 }
 
 func (b *FileBuilder) addNamedImport(moduleSpecifier string, typeOnly bool, names ...string) *ast.Node {
-	specs := make([]*ast.Node, 0, len(names))
-	for _, name := range names {
+	key := importKey{module: moduleSpecifier, typeOnly: typeOnly}
+	entry, exists := b.imports[key]
+	if !exists {
+		entry = &mergedImport{
+			key:     key,
+			names:   make(map[string]bool, len(names)),
+			stmtIdx: len(b.stmts),
+		}
+		b.imports[key] = entry
+		b.stmts = append(b.stmts, nil) // filled below
+	}
+	for _, n := range names {
+		if n != "" {
+			entry.names[n] = true
+		}
+	}
+
+	sortedNames := make([]string, 0, len(entry.names))
+	for n := range entry.names {
+		sortedNames = append(sortedNames, n)
+	}
+	sort.Strings(sortedNames)
+
+	specs := make([]*ast.Node, 0, len(sortedNames))
+	for _, name := range sortedNames {
 		specs = append(specs, b.factory.NewImportSpecifier(false, nil, b.factory.NewIdentifier(name)))
 	}
 	phase := ast.KindUnknown
@@ -139,7 +178,7 @@ func (b *FileBuilder) addNamedImport(moduleSpecifier string, typeOnly bool, name
 	}
 	clause := b.factory.NewImportClause(phase, nil, b.factory.NewNamedImports(b.factory.NewNodeList(specs)))
 	decl := b.factory.NewImportDeclaration(nil, clause, b.factory.NewStringLiteral(moduleSpecifier, ast.TokenFlagsNone), nil)
-	b.stmts = append(b.stmts, decl)
+	b.stmts[entry.stmtIdx] = decl
 	return decl
 }
 
@@ -151,13 +190,68 @@ func (b *FileBuilder) AddDefaultImport(moduleSpecifier, localName string) *ast.N
 	return decl
 }
 
-// DeclOption configures top-level declarations (interface, type alias, enum, function).
+// AddNamespaceImport appends `import * as <alias> from "<moduleSpecifier>";`.
+func (b *FileBuilder) AddNamespaceImport(moduleSpecifier, alias string) *ast.Node {
+	ns := b.factory.NewNamespaceImport(b.factory.NewIdentifier(alias))
+	clause := b.factory.NewImportClause(ast.KindUnknown, nil, ns)
+	decl := b.factory.NewImportDeclaration(nil, clause, b.factory.NewStringLiteral(moduleSpecifier, ast.TokenFlagsNone), nil)
+	b.stmts = append(b.stmts, decl)
+	return decl
+}
+
+// AddExportAll appends `export * from "<moduleSpecifier>";`, or
+// `export * as <alias> from "<moduleSpecifier>";` when an alias is supplied.
+func (b *FileBuilder) AddExportAll(moduleSpecifier string, alias ...string) *ast.Node {
+	var clause *ast.Node
+	if len(alias) > 0 && alias[0] != "" {
+		clause = b.factory.NewNamespaceExport(b.factory.NewIdentifier(alias[0]))
+	}
+	decl := b.factory.NewExportDeclaration(nil, false, clause, b.factory.NewStringLiteral(moduleSpecifier, ast.TokenFlagsNone), nil)
+	b.stmts = append(b.stmts, decl)
+	return decl
+}
+
+// AddNamedExport appends `export { a, b } from "<moduleSpecifier>";`, or
+// `export { a, b };` when moduleSpecifier is empty.
+func (b *FileBuilder) AddNamedExport(moduleSpecifier string, names ...string) *ast.Node {
+	return b.addNamedExport(moduleSpecifier, false, names...)
+}
+
+// AddTypeExport appends `export type { a, b } from "<moduleSpecifier>";`, or
+// `export type { a, b };` when moduleSpecifier is empty.
+func (b *FileBuilder) AddTypeExport(moduleSpecifier string, names ...string) *ast.Node {
+	return b.addNamedExport(moduleSpecifier, true, names...)
+}
+
+func (b *FileBuilder) addNamedExport(moduleSpecifier string, typeOnly bool, names ...string) *ast.Node {
+	specs := make([]*ast.Node, 0, len(names))
+	for _, name := range names {
+		specs = append(specs, b.factory.NewExportSpecifier(false, nil, b.factory.NewIdentifier(name)))
+	}
+	var modSpec *ast.Node
+	if moduleSpecifier != "" {
+		modSpec = b.factory.NewStringLiteral(moduleSpecifier, ast.TokenFlagsNone)
+	}
+	decl := b.factory.NewExportDeclaration(nil, typeOnly, b.factory.NewNamedExports(b.factory.NewNodeList(specs)), modSpec, nil)
+	b.stmts = append(b.stmts, decl)
+	return decl
+}
+
+// AddExportDefault appends `export default <expr>;`.
+func (b *FileBuilder) AddExportDefault(expr *ast.Expression) *ast.Node {
+	decl := b.factory.NewExportAssignment(nil, false, nil, expr)
+	b.stmts = append(b.stmts, decl)
+	return decl
+}
+
+// DeclOption configures top-level declarations (interface, type alias, enum, function, const).
 type DeclOption func(*declConfig)
 
 type declConfig struct {
 	exported       bool
 	declare        bool
 	constMod       bool
+	asyncMod       bool
 	jsdoc          string
 	typeParamSpecs []TypeParamSpec
 	typeParams     []*ast.Node
@@ -176,6 +270,11 @@ func Declare() DeclOption {
 // Const adds the `const` modifier (for `const enum`).
 func Const() DeclOption {
 	return func(c *declConfig) { c.constMod = true }
+}
+
+// Async adds the `async` modifier (for `async function`).
+func Async() DeclOption {
+	return func(c *declConfig) { c.asyncMod = true }
 }
 
 // JSDoc attaches a JSDoc comment to a declaration.
@@ -223,6 +322,9 @@ func (b *FileBuilder) buildModifiers(cfg declConfig) *ast.ModifierList {
 	}
 	if cfg.constMod {
 		mods = append(mods, b.factory.NewModifier(ast.KindConstKeyword))
+	}
+	if cfg.asyncMod {
+		mods = append(mods, b.factory.NewModifier(ast.KindAsyncKeyword))
 	}
 	if len(mods) == 0 {
 		return nil
@@ -470,6 +572,55 @@ func (b *FileBuilder) AddEnum(name string, members []EnumMember, opts ...DeclOpt
 	return decl
 }
 
+// AddConst constructs and appends `export? const name: Type = init;`.
+// Either typ or init may be nil (e.g. type-inferred const or ambient `declare const`).
+func (b *FileBuilder) AddConst(name string, typ *ast.TypeNode, init *ast.Expression, opts ...DeclOption) *ast.Node {
+	cfg := declConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	varDecl := b.factory.NewVariableDeclaration(b.factory.NewIdentifier(name), nil, typ, init)
+	declList := b.factory.NewVariableDeclarationList(b.factory.NewNodeList([]*ast.Node{varDecl}), ast.NodeFlagsConst)
+	stmt := b.factory.NewVariableStatement(b.buildModifiers(cfg), declList)
+	if cfg.jsdoc != "" {
+		b.AttachJSDoc(stmt, cfg.jsdoc)
+	}
+	b.stmts = append(b.stmts, stmt)
+	return stmt
+}
+
+// AddFunction constructs and appends a runtime function declaration with a body block.
+func (b *FileBuilder) AddFunction(name string, params []Param, ret *ast.TypeNode, body []*ast.Statement, opts ...DeclOption) *ast.Node {
+	cfg := declConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var tpList *ast.NodeList
+	if resolved := b.resolveTypeParams(cfg); len(resolved) > 0 {
+		tpList = b.factory.NewNodeList(resolved)
+	}
+	block := b.factory.NewBlock(b.factory.NewNodeList(body), true)
+	decl := b.factory.NewFunctionDeclaration(
+		b.buildModifiers(cfg),
+		nil,
+		b.factory.NewIdentifier(name),
+		tpList,
+		b.buildParamList(params),
+		ret,
+		nil,
+		block,
+	)
+	if cfg.jsdoc != "" {
+		b.AttachJSDoc(decl, cfg.jsdoc)
+	}
+	b.stmts = append(b.stmts, decl)
+	return decl
+}
+
 // AddDeclareFunction appends a function signature declaration (useful for .d.ts generation).
 func (b *FileBuilder) AddDeclareFunction(name string, params []Param, ret *ast.TypeNode, opts ...DeclOption) *ast.Node {
 	cfg := declConfig{declare: true}
@@ -513,10 +664,11 @@ func (b *FileBuilder) SourceFile(fileName string) *ast.SourceFile {
 		FileName: rooted,
 		PathKey:  tspath.CaseSensitive.PathKey(rooted.AsPath()),
 	}
+	stmts := compactNodes(b.stmts)
 	sf := b.factory.NewSourceFile(
 		opts,
 		"",
-		b.factory.NewNodeList(b.stmts),
+		b.factory.NewNodeList(stmts),
 		b.factory.NewToken(ast.KindEndOfFile),
 	)
 	ast.SetParentInChildren(sf)

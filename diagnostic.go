@@ -12,15 +12,23 @@ import (
 )
 
 // Diagnostic is a human- and machine-friendly TypeScript compiler diagnostic
-// with resolved 1-based line and column coordinates.
+// with resolved 1-based start and end line/column coordinates.
 type Diagnostic struct {
-	File     string
-	Line     int // 1-based line number (0 if not associated with a file)
-	Column   int // 1-based UTF-16 column number (0 if not associated with a file)
-	Code     int32
-	Category string
-	Message  string
-	Raw      *ast.Diagnostic
+	File      string
+	Line      int // 1-based start line number (0 if not associated with a file)
+	Column    int // 1-based start UTF-16 column number (0 if not associated with a file)
+	EndLine   int // 1-based end line number
+	EndColumn int // 1-based end UTF-16 column number
+	Length    int // Byte length of the diagnostic span
+	Code      int32
+	Category  string
+	Message   string
+	Raw       *ast.Diagnostic
+}
+
+// IsError reports whether this diagnostic has category "error".
+func (d Diagnostic) IsError() bool {
+	return d.Category == "error"
 }
 
 // String formats the diagnostic in standard tsc-like form.
@@ -29,6 +37,27 @@ func (d Diagnostic) String() string {
 		return fmt.Sprintf("%s:%d:%d - %s TS%d: %s", d.File, d.Line, d.Column, d.Category, d.Code, d.Message)
 	}
 	return fmt.Sprintf("%s TS%d: %s", d.Category, d.Code, d.Message)
+}
+
+// HasErrors reports whether any diagnostic in diags has category "error".
+func HasErrors(diags []Diagnostic) bool {
+	for _, d := range diags {
+		if d.IsError() {
+			return true
+		}
+	}
+	return false
+}
+
+// ErrorsOnly returns a slice containing only error-category diagnostics.
+func ErrorsOnly(diags []Diagnostic) []Diagnostic {
+	var out []Diagnostic
+	for _, d := range diags {
+		if d.IsError() {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // Diagnostics collects options, syntactic, global, and semantic diagnostics for
@@ -64,7 +93,7 @@ func (p *Project) FileDiagnostics(ctx context.Context, file *ast.SourceFile) []D
 }
 
 // FormatDiagnostic converts a raw *ast.Diagnostic into a Diagnostic with
-// 1-based line/column positions and a flattened message string.
+// 1-based start/end line and column positions and a flattened message string.
 func FormatDiagnostic(d *ast.Diagnostic) Diagnostic {
 	if d == nil {
 		return Diagnostic{}
@@ -73,6 +102,7 @@ func FormatDiagnostic(d *ast.Diagnostic) Diagnostic {
 	msg := diagnosticwriter.FlattenDiagnosticMessage(wrapped, "\n", locale.Default)
 
 	res := Diagnostic{
+		Length:   d.Len(),
 		Code:     d.Code(),
 		Category: categoryString(d.Category()),
 		Message:  msg,
@@ -83,6 +113,9 @@ func FormatDiagnostic(d *ast.Diagnostic) Diagnostic {
 		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, d.Pos())
 		res.Line = line + 1
 		res.Column = int(col) + 1
+		endLine, endCol := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, d.End())
+		res.EndLine = endLine + 1
+		res.EndColumn = int(endCol) + 1
 	}
 	return res
 }

@@ -2,9 +2,9 @@
 
 **EX**pose **I**nternal **T**ype**S**cript — a maintainable, `go get`-able Go library exposing the Go-native TypeScript 7 compiler (`github.com/microsoft/TypeScript/tsc`) for:
 
-1. **Static Analysis, Type Checking & Transforms (`exits`)**: Parse, print, format, transpile, and transform TypeScript files, or load full `tsconfig.json` and zero-disk virtual projects (`exits.Open`, `exits.NewVirtual`, `exits.NewFromFS`) with embedded `lib.*.d.ts`, incremental updates, safe `WithChecker` leasing, and in-memory `.js` / `.d.ts` emit.
-2. **TypeScript Code Generation (`tsgen`)**: Generate valid, formatted `.ts` / `.d.ts` files from Go structs (`reflect` or `go/types`) or declarative AST builders backed by TypeScript's real `NodeFactory`, `EmitContext`, and `Printer`.
-3. **Read-Only Semantic Extraction (`inspect`)**: Resolve module exports/aliases, JSDoc tags, recursive semantic type graphs (`DescribeType`), and utility type AST expansion (`ExpandTypeToAST`) to generate JSON Schema, OpenAPI, Go/Rust/Python code, or RPC stubs.
+1. **Static Analysis, Type Checking & Transforms (`exits`)**: Parse, print, format, transpile, and transform TypeScript files, or load full `tsconfig.json` and zero-disk virtual projects (`exits.Open`, `exits.NewVirtual`, `exits.NewFromFS`, `exits.WithOverlay`) with embedded `lib.*.d.ts`, incremental `UpdateFile`, parallel `ForEachFileParallel`, safe `WithChecker` leasing, diagnostic spans, and in-memory `.js` / `.d.ts` emit.
+2. **TypeScript Code Generation (`tsgen`)**: Generate valid, formatted `.ts` / `.d.ts` files (interfaces, types, enums, constants, functions, re-exports, auto-merged imports) from Go structs (`reflect` or `go/types`, including generics, `json:",string"`, `json.RawMessage`, `encoding.TextMarshaler`) or declarative AST builders backed by TypeScript's real `NodeFactory`, `EmitContext`, and `Printer`.
+3. **Read-Only Semantic Extraction (`inspect`)**: Resolve module exports/aliases and import dependency graphs (`Imports`), JSDoc `@param`/tags, decorators, class inheritance, labeled tuples, built-in types (`Date`, `Map`, `Set`, `RegExp`, TypedArrays), cycle-safe semantic type graphs (`DescribeType`), and utility type AST expansion (`ExpandTypeToAST`).
 
 ## Architecture (2-Layer Hybrid)
 
