@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/microsoft/TypeScript.git",
   "ref": "main",
-  "commit": "c567069899acb5d37eaa07276a17f281f8004210",
+  "commit": "5b5c3cf247c8da59b67ab5c97e5265fa2990fe45",
   "subdir": "tsc",
   "upstreamModule": "github.com/microsoft/TypeScript/tsc",
   "targetModule": "github.com/ironpark/exits",
